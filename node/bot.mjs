@@ -9,19 +9,20 @@
 // mid-priced contracts bleeds fees, while a near-certain favourite is
 // cheap to enter and its price mechanically drifts toward $1 as its
 // end date approaches. So this bot buys tiny positions in many
-// diversified 0.93-0.985 favourite-side contracts, once each, and then
+// diversified 0.90-0.998 favourite-side contracts, once each, and then
 // does almost nothing.
 //
-// Universe (picked once, then frozen in state): most-traded open
-// Polymarket favourite-side contracts that predicted.gg lists, mid
-// 0.93-0.985, spread <= 0.02, 24h volume >= $8k, ending between
-// 2026-12-31 and 2027-04-30 (theta inside the race window, no
-// same-day sports binaries), book deep enough that a per-name order
-// fills within 0.6c of the ask, at most 2 names per theme cluster
-// (Cuba, Bitcoin, Middle East, ...) so one headline cannot flip the
-// whole book.
+// Universe (picked once, then frozen in state): the venue lists only
+// a few dozen prediction contracts, so the bot starts from its own
+// instrument list and joins Polymarket books onto it. Favourite side
+// only, mid 0.90-0.998, spread <= 0.02, 24h volume >= $2k, ending
+// 2026-12-31 or later (theta inside the race window, no same-day
+// sports binaries), book deep enough that a per-name order fills
+// within 1c of the ask, at most 3 names per theme cluster (Cuba,
+// Bitcoin, Middle East, ...) so one headline cannot flip the book.
+// Names ending by late January come first, then cheapest carry.
 //
-// Sizing: 14 names x 1.5% of equity, 21% total cap. One market buy
+// Sizing: 17 names x 1.3% of equity, 23% total cap. One market buy
 // per name, tagged mf1.<commit8>.<n>. No rebalancing, no averaging
 // down, no new names after the initial book is on (replacements only
 // if an initial order is refused, and only before 2027-01-01T12:00Z).
@@ -36,18 +37,18 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
-const PICKS = 14;
-const PER_NAME_FRAC = 0.015;
-const TOTAL_FRAC = 0.21;
-const MIN_MID = 0.93;
-const MAX_MID = 0.985;
+const PICKS = 17;
+const PER_NAME_FRAC = 0.013;
+const TOTAL_FRAC = 0.23;
+const MIN_MID = 0.90;
+const MAX_MID = 0.998;
 const MAX_SPREAD = 0.02;
-const MIN_VOLUME_24H = 8_000;
-const MIN_BID_DEPTH = 3_000;
-const MAX_SLIPPAGE = 0.006;
-const CLUSTER_CAP = 2;
+const MIN_VOLUME_24H = 2_000;
+const MIN_BID_DEPTH = 1_000;
+const MAX_SLIPPAGE = 0.01;
+const CLUSTER_CAP = 3;
 const END_MIN_MS = Date.parse('2026-12-31T00:00:00Z');
-const END_MAX_MS = Date.parse('2027-04-30T00:00:00Z');
+const END_MAX_MS = Date.parse('2028-12-31T00:00:00Z');
 const LAST_BUY_MS = Date.parse('2027-01-01T12:00:00Z');
 const LOCK_MID = 0.995;
 const BREAKDOWN_MID = 0.85;
@@ -161,27 +162,32 @@ function avgBuyPrice(book, notional) {
 
 async function pickUniverse(state, equity) {
   const perName = equity * PER_NAME_FRAC;
+  // The venue lists only a few dozen prediction contracts, so start from
+  // its own instrument list and join Polymarket books onto it, instead of
+  // scanning Gamma and discovering most names are not listed here.
+  const inst = await api(state, '/v1/instruments?asset_class=prediction&resolution_status=open&limit=500');
+  const wanted = new Map((inst.items ?? [])
+    .filter((i) => i.tradable && !i.close_only && i.asset_class === 'prediction')
+    .map((i) => [i.symbol, i]));
   const candidates = [];
-  for (let offset = 0; offset < 1000; offset += 100) {
+  for (let offset = 0; offset < 5000 && candidates.length < wanted.size; offset += 100) {
     const markets = await fetchJson(
       `https://gamma-api.polymarket.com/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`);
     for (const m of markets) {
       const tokens = asList(m.version === 'v2' ? m.positionIds : m.clobTokenIds);
-      const prices = asList(m.outcomePrices).map(Number);
-      if (!m.slug || tokens.length !== 2 || prices.length !== 2) continue;
-      const endsAt = Date.parse(m.endDate);
-      if (!(endsAt >= END_MIN_MS && endsAt <= END_MAX_MS)) continue;
-      const volume = Number(m.volume24hr) || 0;
-      if (volume < MIN_VOLUME_24H) continue;
-      const side = prices[0] >= 0.5 ? 0 : 1;
-      candidates.push({
-        slug: m.slug,
-        symbol: contractSymbol(m.slug, side === 0 ? 'YES' : 'NO', tokens[side]),
-        token: tokens[side],
-        volume,
-        endsAt,
-        cluster: clusterOf(m.slug),
-      });
+      if (!m.slug || tokens.length !== 2) continue;
+      for (const [i, side] of ['YES', 'NO'].entries()) {
+        const symbol = contractSymbol(m.slug, side, tokens[i]);
+        if (!wanted.has(symbol)) continue;
+        candidates.push({
+          slug: m.slug,
+          symbol,
+          token: tokens[i],
+          volume: Number(m.volume24hr) || 0,
+          endsAt: Date.parse(m.endDate),
+          cluster: clusterOf(m.slug),
+        });
+      }
     }
     if (markets.length < 100) break;
   }
@@ -189,22 +195,22 @@ async function pickUniverse(state, equity) {
   const liquid = candidates
     .map((c) => ({ ...c, book: books.get(c.token) }))
     .filter((c) => c.book && c.book.mid >= MIN_MID && c.book.mid <= MAX_MID
-      && c.book.spread <= MAX_SPREAD && c.book.bidDepth >= MIN_BID_DEPTH)
+      && c.book.spread <= MAX_SPREAD && c.book.bidDepth >= MIN_BID_DEPTH
+      && c.volume >= MIN_VOLUME_24H
+      && c.endsAt >= END_MIN_MS && c.endsAt <= END_MAX_MS)
     .map((c) => ({ ...c, avgPx: avgBuyPrice(c.book, perName) }))
     .filter((c) => c.avgPx !== null && c.avgPx <= c.book.ask + MAX_SLIPPAGE)
-    // Soonest theta first, then most traded.
-    .sort((a, b) => (a.endsAt - b.endsAt) || (b.volume - a.volume));
+    // Theta inside the window first (ends by late January), then the
+    // cheapest carry (lowest mid) first.
+    .sort((a, b) => ((a.endsAt <= Date.parse('2027-01-28T00:00:00Z') ? 0 : 1)
+      - (b.endsAt <= Date.parse('2027-01-28T00:00:00Z') ? 0 : 1))
+      || (a.book.mid - b.book.mid));
   const picks = [];
   const perCluster = new Map();
   for (const c of liquid) {
     if (picks.length >= PICKS + 16) break;
     const n = perCluster.get(c.cluster) ?? 0;
     if (picks.length < PICKS && n >= CLUSTER_CAP) continue;
-    try {
-      const inst = await api(state, `/v1/instruments/${encodeURIComponent(c.symbol)}`);
-      const item = inst.item ?? inst;
-      if (!(item.tradable && !item.close_only && item.asset_class === 'prediction')) continue;
-    } catch { continue; }
     picks.push(c);
     perCluster.set(c.cluster, n + 1);
   }

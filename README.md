@@ -19,14 +19,16 @@ end date approaches.
 
 ## How it trades
 
-- **Universe, picked once.** The most-traded open Polymarket
-  favourite-side contracts that predicted.gg lists, mid price
-  0.93–0.985, spread at most 0.02, 24h volume at least $8k, ending
-  2026-12-31 to 2027-04-30 so theta accrues inside the race window,
-  with a book deep enough to fill a per-name order within 0.6c of the
-  ask. At most 2 names per theme cluster (Cuba, Bitcoin, Middle East,
-  …), so one headline cannot flip the whole book. Soonest end first.
-- **Sizing.** 14 names × 1.5% of equity, 21% total exposure cap, one
+- **Universe, picked once.** The venue lists only a few dozen
+  prediction contracts, so the bot starts from its own instrument
+  list and joins Polymarket books onto it: favourite side only, mid
+  price 0.90–0.998, spread at most 0.02, 24h volume at least $2k,
+  ending 2026-12-31 or later so theta accrues inside the race
+  window, with a book deep enough to fill a per-name order within 1c
+  of the ask. At most 3 names per theme cluster (Cuba, Bitcoin,
+  Middle East, …), so one headline cannot flip the whole book. Names
+  ending by late January first, then cheapest carry.
+- **Sizing.** 17 names × 1.3% of equity, 23% total exposure cap, one
   market buy per name. No rebalancing, no averaging down, no new
   names once the book is on; a refused initial order is replaced from
   the reserve list, and only before 2027-01-01T12:00Z.
